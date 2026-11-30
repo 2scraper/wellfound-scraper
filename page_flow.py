@@ -206,8 +206,42 @@ def content_obtained(state: str) -> bool:
     return STATE_POLICY.get(state, STATE_POLICY["unknown"])["obtained"]
 
 
+BROWSER_CLOSED = "browser_closed"
+
+
+class BrowserClosed(RuntimeError):
+    """The browser went away under a page read (a closed remote session, a
+    crashed Chromium). An engine raises it where only the connection state,
+    not the driver's exception, says so."""
+
+
+# What each driver raises once the browser behind it is gone, measured
+# 2026-11-27 by killing a local Chromium under each one. Over CDP Playwright
+# still reports is_closed() False and is_connected() True, so the exception
+# is the only sign. A page that is merely navigating raises something else
+# ("page is navigating", "Execution context was destroyed") and is not this.
+_BROWSER_GONE_TYPES = ("TargetClosedError", "InvalidSessionIdException")
+_BROWSER_GONE_MARKERS = (
+    "Target page, context or browser has been closed",        # Playwright
+    "Session closed. Most likely the page has been closed",   # pyppeteer
+    "invalid session id",                                     # Selenium
+)
+
+
+def browser_gone(exc: BaseException) -> bool:
+    """True when `exc` means the browser itself is gone, not a busy page.
+
+    A dead browser is a transport failure: the page ends `load_failed`, so
+    the run exits 5, or 6 with the rows gathered before it written — not a
+    crash (exit 1) that throws those rows away."""
+    if isinstance(exc, BrowserClosed) or type(exc).__name__ in _BROWSER_GONE_TYPES:
+        return True
+    text = str(exc)
+    return any(m in text for m in _BROWSER_GONE_MARKERS)
+
+
 def stop_reason_for(load_failed: bool, blocked_by: Optional[str],
-                    state: Optional[str]) -> str:
+                    state: Optional[str], browser_closed: bool = False) -> str:
     """The stop reason for a page that did not yield rows.
 
     One implementation because the engines derive this in seven places
@@ -216,6 +250,8 @@ def stop_reason_for(load_failed: bool, blocked_by: Optional[str],
     is deliberately NOT in `COMPLETE_STOP_REASONS`, so a zero-row run
     carrying it exits 5 rather than 4.
     """
+    if browser_closed:
+        return BROWSER_CLOSED
     if load_failed:
         return "page_load_timeout"
     if blocked_by:

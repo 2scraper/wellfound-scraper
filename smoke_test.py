@@ -4141,6 +4141,178 @@ def check_proxy_budget_zero_beats_the_environment():
     _ok("an unset --proxy-budget-mb is filled from the environment "
         f"(got {unset.proxy_budget_mb!r})", unset.proxy_budget_mb == "3")
 
+def _browser_gone_error(engine_name):
+    """The exception the engine's driver raises once the browser is gone
+    (measured 2026-11-27 by killing a local Chromium under each driver), or
+    None when the driver library is absent."""
+    try:
+        if engine_name == "playwright_scraper":
+            from playwright._impl._errors import TargetClosedError
+            return TargetClosedError()
+        from pyppeteer.errors import NetworkError
+        return NetworkError("Protocol Error (Runtime.callFunctionOn): Session "
+                            "closed. Most likely the page has been closed.")
+    except ImportError:
+        return None
+
+
+def _scrape_with_a_browser_that_dies(engine, dead, die_on_nav, *extra):
+    """The engine's real scrape() and page fetch over a fake page that serves
+    LISTING_NEXT_DATA, and whose reads raise `dead` from navigation number
+    `die_on_nav` on. Returns (exit code or "crash (...)", sidecar, navs, out)."""
+    import types
+    from unittest import mock
+    tmp = tempfile.mkdtemp()
+    args = _engine_args(engine, tmp, None, "--delay", "0", "--retry-delay",
+                        "0", "--format", "json", *extra)
+    navs = []
+
+    class Page:
+        url = "about:blank"
+
+        def _read(self, value):
+            if len(navs) >= die_on_nav:
+                raise dead
+            return value
+
+        def goto(self, url, *a, **k):
+            navs.append(url)
+            self.url = url
+            return types.SimpleNamespace(status=200)
+
+        def content(self):
+            return self._read(LISTING_NEXT_DATA)
+
+        def evaluate(self, *a, **k):
+            return self._read({})
+
+        def query_selector_all(self, sel):
+            return self._read([])
+
+        def querySelectorAll(self, sel):
+            return self._read([])
+
+        def wait_for_timeout(self, ms):
+            self._read(None)
+
+        def screenshot(self, *a, **k):
+            pass
+
+    session = types.SimpleNamespace(
+        page=Page(), pool=None, close=lambda: None, relaunch=lambda: None,
+        bridge=types.SimpleNamespace(run=lambda x, *a, **k: x,
+                                     close=lambda: None))
+    session.open = lambda: session
+    with contextlib.ExitStack() as stack:
+        for patch in _engine_session_mocks(engine):
+            stack.enter_context(patch)
+        if engine.__name__ == "playwright_scraper":
+            engine._BrowserSession.return_value = session
+        else:
+            engine._Session.return_value = session
+            engine._AsyncBridge.return_value = session.bridge
+        stack.enter_context(mock.patch.object(
+            engine, "handle_captcha_if_present", lambda *a, **k: False))
+        stack.enter_context(mock.patch.object(engine.time, "sleep"))
+        stack.enter_context(mock.patch.object(
+            engine.page_flow, "content_timeout_ms", lambda *a: 0))
+        stack.enter_context(_captured_output())
+        try:
+            rc = engine.scrape(args)
+        except Exception as e:  # noqa: BLE001 — the crash this guards against
+            rc = "crash (%s)" % type(e).__name__
+    out = os.path.join(tmp, "out")
+    meta = (json.load(open(out + ".meta.json"))
+            if os.path.exists(out + ".meta.json") else {})
+    return rc, meta, navs, out
+
+
+def check_a_navigating_page_is_not_a_closed_browser():
+    """page_flow.browser_gone matches only a browser that is gone: a page
+    that is only navigating stays a quiet retry, as before."""
+    import page_flow
+    for text in ("Page.content: Unable to retrieve content because the page "
+                 "is navigating and changing the content.",
+                 "Execution context was destroyed, most likely because of a "
+                 "navigation.", "net::ERR_CONNECTION_CLOSED"):
+        check("browser_gone leaves %r alone" % text[:40],
+              not page_flow.browser_gone(Exception(text)))
+    check("browser_gone knows Selenium's dead session",
+          page_flow.browser_gone(Exception("invalid session id")))
+    for name in ("playwright_scraper", "puppeteer_scraper"):
+        dead = _browser_gone_error(name)
+        if dead is not None:
+            check("%s: browser_gone knows the driver's own error" % name,
+                  page_flow.browser_gone(dead), repr(dead))
+
+
+def check_a_browser_that_closes_mid_run_is_a_transport_failure():
+    """A browser that goes away mid-run (a closed Scraping Browser session, a
+    crashed Chromium) let the driver's exception escape `_fetch_one_page`:
+    exit 1, and the rows of the pages already read were thrown away. It is a
+    transport failure: exit 5 with nothing read, exit 6 with the earlier rows
+    written and the page named as failed."""
+    for name in ("playwright_scraper", "puppeteer_scraper"):
+        engine = _import_engine(name)
+        dead = _browser_gone_error(name)
+        if engine is None or dead is None:
+            skip(name + " closed browser", "driver library not installed")
+            continue
+        rc, meta, navs, out = _scrape_with_a_browser_that_dies(
+            engine, dead, 1, "--pages", "1")
+        equal("%s: the browser closing on page 1 is exit 5" % name, rc, 5)
+        check("%s: ...and nothing is written" % name,
+              not os.path.exists(out + ".json"))
+
+        rc, meta, navs, out = _scrape_with_a_browser_that_dies(
+            engine, dead, 2, "--pages", "3", "--retries", "3")
+        equal("%s: the browser closing on page 2 is exit 6" % name, rc, 6)
+        equal("%s: ...partial" % name, meta.get("status"), "partial")
+        equal("%s: ...why" % name, meta.get("stop_reason"), "browser_closed")
+        equal("%s: ...which page" % name, meta.get("pages_failed"), [2])
+        rows = (json.load(open(out + ".json", encoding="utf-8"))
+                if os.path.exists(out + ".json") else [])
+        equal("%s: ...and page 1's rows are written" % name, len(rows), 6)
+        equal("%s: ...page 2 was not re-fetched into a dead browser" % name,
+              len(navs), 2)
+
+
+def check_a_worker_whose_browser_closed_stops_taking_pages():
+    """Under --concurrency, a worker whose browser closed records that page
+    as failed and stops, instead of failing every page left in the queue
+    through the same dead browser."""
+    engine = _import_engine("playwright_scraper")
+    dead = _browser_gone_error("playwright_scraper")
+    if engine is None or dead is None:
+        return
+    from unittest import mock
+
+    def fetch(session, args, pool, page_num, url):
+        if page_num == 3:
+            raise dead
+        return engine.PageOutcome(page_num=page_num, url=url,
+                                  products=[object()], state="content")
+
+    session = mock.MagicMock()
+    session.open.return_value = session
+    session.pool = None
+    with contextlib.ExitStack() as stack:
+        for patch in _engine_session_mocks(engine):
+            stack.enter_context(patch)
+        engine._BrowserSession.return_value = session
+        stack.enter_context(mock.patch.object(engine, "_fetch_page", fetch,
+                                              create=True))
+        stack.enter_context(_captured_output())
+        results, unattempted, _ = engine._fetch_pages_concurrently(
+            argparse.Namespace(delay=0, mode="role"), None,
+            [(n, "u%d" % n) for n in range(2, 6)], 1)
+    page3 = [o for o in results if o.page_num == 3]
+    check("the page whose browser closed is a failed load",
+          bool(page3) and page3[0].load_failed and not page3[0].ok,
+          repr(page3))
+    equal("the pages after it are left unattempted", unattempted, [4, 5])
+
+
 CHECKS = [v for k, v in sorted(globals().items()) if k.startswith("check_")]
 
 

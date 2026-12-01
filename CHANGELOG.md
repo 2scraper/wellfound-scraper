@@ -21,7 +21,10 @@ does it leads the release notes rather than being discovered from a bill.
 > (3) A run through a local proxy now **stops at 10 MB of proxy traffic** by
 > default (`--proxy-budget-mb`, `0` = no cap): it keeps its rows and exits
 > **6** (**5** with none) with `stop_reason: proxy_budget_exceeded`, and it
-> always writes `<out>.latest_attempt.meta.json`.
+> always writes `<out>.latest_attempt.meta.json`. (4) A browser that closes
+> mid-run now ends as **exit 5** (nothing read yet) or **exit 6** (the rows of
+> the earlier pages written), with `stop_reason: browser_closed` and the page
+> in `pages_failed`, instead of a crash (**exit 1**) that discarded the rows.
 
 ### Added
 
@@ -73,6 +76,18 @@ does it leads the release notes rather than being discovered from a bill.
 ### Fixed
 
 - The pyppeteer and Selenium proxy meter counts only `http://` / `https://` requests and responses that came over the network. Chrome's own loads (the `chrome://` new-tab page, `data:`, `blob:`), cache hits (`requestServedFromCache`, `fromDiskCache`, `fromPrefetchCache`, `fromServiceWorker`) and Chrome's error page count nothing. A sibling repo's Selenium run had counted about 2.8 MB of new-tab scripts while its proxy carried about 6 KB. The pyppeteer block sent once the budget is spent now reaches the page's own event loop even when the budget runs out on another thread.
+- **A browser that closed mid-run crashed the Playwright and pyppeteer
+  engines.** Killing Chromium under a run, or a remote session closing,
+  raised the driver's own error (`TargetClosedError`, or pyppeteer's
+  "Session closed") out of a page read or wait. The run ended as an
+  unhandled crash, exit 1, and the rows of the pages already read were
+  discarded. The page now ends as a failed load and goes through the
+  existing partial-run path. A navigation into the dead browser is not
+  retried, a `--concurrency` worker whose browser closed stops taking
+  pages, and pyppeteer's page reads are bounded at 15 s and check the
+  connection instead of waiting out the 120 s call limit. A page that is
+  only navigating is still retried quietly. The Selenium engine is
+  unchanged: under the same kill it already exited 5.
 
 ## [0.2.1] — 2026-10-16
 
